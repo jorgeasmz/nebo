@@ -1,0 +1,1667 @@
+#!/usr/bin/env python3
+"""
+nebo — reduce the file size of PDFs exported from Nebo (MyScript),
+optionally give them a black background (--dark), and convert Nebo's own
+.nebo notebooks straight to a small PDF.
+
+Nebo stores every handwritten stroke as a filled vector outline made of
+thousands of high-precision points. This tool:
+  1. simplifies those outlines with the Douglas-Peucker algorithm
+     (tolerance in PDF points; 1 pt = 1/72 in ≈ 0.353 mm),
+  2. rounds stroke coordinates,
+  3. only with --images or --fit: resamples oversized images (to 300 ppi;
+     figures as a 256-colour palette, photos as high-quality JPEG),
+  4. recompresses the whole PDF.
+Text, fonts and colours are left untouched. Strokes and text stay vector.
+
+With --dark (or --dark-only) the page background becomes black and every
+neutral colour is inverted: black ink becomes white, greys flip
+(light grey <-> dark grey). Coloured inks and images keep their colours.
+Nebo's own "preserve background" export can't do this in dark mode.
+
+.nebo notebooks (Export → MyScript Notes format) are read directly: strokes,
+ruler lines, circles, colours, moved/rotated selections and pasted images.
+They become a vector PDF that is already simplified (no 140 MB detour), with
+Nebo's invisible layer of recognized text, so the notes can be searched
+(Ctrl+F), selected and copied (--no-text leaves it out).
+
+Examples:
+  nebo notes.pdf                  -> strokes only, images untouched (any size)
+  nebo notes.pdf --images         -> strokes and images (any size)
+  nebo notes.pdf --fit            -> until ≤ 10 MB: strokes first, then images
+  nebo notes.pdf --fit 8MB        -> same, until ≤ 8 MB
+Output: notes_compressed.pdf (.nebo notebooks: notebook.pdf).
+
+Exit codes:
+  0 ok · 1 error · 2 invalid arguments · 3 --fit size not reached ·
+  4 verification found differences
+
+Requirements: Python 3.8+, pikepdf (installs Pillow). For --verify: pypdfium2 and numpy.
+"""
+import argparse
+import io
+import math
+import os
+import re
+import struct
+import sys
+import tempfile
+import time
+
+try:
+    import pikepdf
+    from pikepdf import ContentStreamInlineImage, ContentStreamInstruction, Operator
+except ImportError:
+    sys.exit("Missing library 'pikepdf'. Install it with:  pip install pikepdf")
+
+SUFFIX = "_compressed"
+DARK_SUFFIX = "_dark"
+PT_TO_MM = 25.4 / 72
+FIT_DEFAULT = 10_000_000                  # --fit without a size: 10 MB
+FIT_SAFE_TOLERANCES = [0.2, 0.25, 0.3]    # --fit, safe steps (not visible)
+FIT_SAFE_DPIS = [250, 200, 150]
+FIT_FORCED_TOLERANCES = [0.4, 0.5]        # --fit, last resort: strokes get visibly thinner/rounder
+FIT_FORCED_DPIS = [120, 100]              # last resort: figures get visibly softer
+DEFAULT_IMAGE_DPI = 300                   # images drawn above 1.3×this are resampled to it
+VERIFY_THRESHOLD_PCT = 0.5                # max % of changed pixels per page accepted by --verify
+SMALL_SHAPE_FACTOR = 6                    # shapes smaller than 6×tolerance are never simplified
+NEUTRAL_SPREAD = 0.04                     # max channel difference for a colour to count as grey (--dark)
+OP_L, OP_M = Operator("l"), Operator("m")
+PAINT_OPS = {"f", "F", "f*", "S", "s", "B", "B*", "b", "b*", "n"}
+
+
+# ----------------------------------------------------------------------------
+# Stroke simplification
+# ----------------------------------------------------------------------------
+def douglas_peucker(pts, eps):
+    """Return the subset of `pts` needed so that no removed point lies farther
+    than `eps` from the simplified polyline. First and last points are kept."""
+    n = len(pts)
+    if n < 3:
+        return pts
+    keep = [False] * n
+    keep[0] = keep[-1] = True
+    eps2 = eps * eps
+    stack = [(0, n - 1)]
+    while stack:
+        a, b = stack.pop()
+        ax, ay = pts[a]
+        bx, by = pts[b]
+        dx, dy = bx - ax, by - ay
+        d2 = dx * dx + dy * dy
+        best, idx = -1.0, -1
+        for i in range(a + 1, b):
+            px, py = pts[i]
+            if d2 == 0:
+                dist = (px - ax) ** 2 + (py - ay) ** 2
+            else:
+                cross = dx * (py - ay) - dy * (px - ax)
+                dist = cross * cross / d2  # squared distance to the line
+            if dist > best:
+                best, idx = dist, i
+        if best > eps2:
+            keep[idx] = True
+            stack.append((a, idx))
+            stack.append((idx, b))
+    return [p for p, k in zip(pts, keep) if k]
+
+
+def process_page(page, eps, decimals):
+    """Rewrite one page's drawing instructions.
+    Returns (new_instructions, points_before, points_after)."""
+
+    def rnd(x):
+        v = round(float(x), decimals)
+        return int(v) if v == int(v) else v
+
+    out = []
+    run = []             # points of consecutive 'l' (lineto) operators
+    anchor = None        # current point, already written (start of the run)
+    subpath_start = None
+    before = after = 0
+
+    def flush():
+        nonlocal before, after
+        if not run:
+            return
+        pts = ([anchor] if anchor is not None else []) + run
+        xs = [q[0] for q in pts]
+        ys = [q[1] for q in pts]
+        # small shapes (dots, accents, commas) are kept intact so they don't vanish
+        if max(xs) - min(xs) < SMALL_SHAPE_FACTOR * eps and max(ys) - min(ys) < SMALL_SHAPE_FACTOR * eps:
+            simplified = pts
+        else:
+            simplified = douglas_peucker(pts, eps)
+        if anchor is not None:
+            simplified = simplified[1:]  # the anchor was already written (m, c, ...)
+        before += len(run)
+        after += len(simplified)
+        for x, y in simplified:
+            out.append(ContentStreamInstruction([rnd(x), rnd(y)], OP_L))
+        run.clear()
+
+    for inst in pikepdf.parse_content_stream(page):
+        if isinstance(inst, ContentStreamInlineImage):
+            flush()
+            out.append(inst)
+            continue
+        op = str(inst.operator)
+        operands = inst.operands
+
+        if op == "l":
+            run.append((float(operands[0]), float(operands[1])))
+            continue
+
+        flush()
+        if op == "m":
+            anchor = subpath_start = (float(operands[0]), float(operands[1]))
+            out.append(ContentStreamInstruction([rnd(v) for v in operands], OP_M))
+        elif op in ("c", "v", "y"):
+            anchor = (float(operands[-2]), float(operands[-1]))
+            out.append(ContentStreamInstruction([rnd(v) for v in operands], inst.operator))
+        elif op == "re":
+            anchor = subpath_start = (float(operands[0]), float(operands[1]))
+            out.append(ContentStreamInstruction([rnd(v) for v in operands], inst.operator))
+        elif op == "h":
+            anchor = subpath_start
+            out.append(inst)
+        else:
+            if op in PAINT_OPS:
+                anchor = subpath_start = None
+            out.append(inst)
+    flush()
+    return out, before, after
+
+
+# ----------------------------------------------------------------------------
+# Dark background (--dark): black page, neutral colours inverted
+# ----------------------------------------------------------------------------
+DIRECT_COLOR_OPS = {"g": 1, "G": 1, "rg": 3, "RG": 3, "k": 4, "K": 4}
+SPACE_COLOR_OPS = {"sc", "scn", "SC", "SCN"}
+DIRECT_SPACES = {"/DeviceGray": 1, "/G": 1, "/CalGray": 1,
+                 "/DeviceRGB": 3, "/RGB": 3, "/CalRGB": 3,
+                 "/DeviceCMYK": 4, "/CMYK": 4}
+
+
+def _rnd4(x):
+    v = round(float(x), 4)
+    return int(v) if v == int(v) else v
+
+
+def _invert_neutral(vals):
+    """Invert a grey colour given as 1 (gray), 3 (RGB) or 4 (CMYK) components.
+    Returns the new components, or None if the colour isn't grey (left as is)."""
+    if len(vals) == 1:
+        return [1 - vals[0]]
+    if len(vals) == 3:
+        if max(vals) - min(vals) > NEUTRAL_SPREAD:
+            return None
+        v = 1 - sum(vals) / 3
+        return [v, v, v]
+    if len(vals) == 4:
+        c, m, y, k = vals
+        rgb = [(1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k)]
+        if max(rgb) - min(rgb) > NEUTRAL_SPREAD:
+            return None
+        # new brightness = 1 - old brightness, written as pure K
+        return [0, 0, 0, sum(rgb) / 3]
+    return None
+
+
+def _space_components(cs, resources):
+    """Components of a colour space if it is a plain gray / RGB / CMYK-like one
+    (Device*, Cal*, ICCBased). None for Indexed, Pattern, Separation, Lab, ..."""
+    try:
+        if isinstance(cs, pikepdf.Name):
+            if str(cs) in DIRECT_SPACES:
+                return DIRECT_SPACES[str(cs)]
+            named = resources.get("/ColorSpace", {}) if resources is not None else {}
+            cs = named.get(cs)
+            if cs is None:
+                return None
+            if isinstance(cs, pikepdf.Name):
+                return DIRECT_SPACES.get(str(cs))
+        if isinstance(cs, pikepdf.Array) and len(cs):
+            family = str(cs[0])
+            if family == "/ICCBased":
+                n = int(cs[1].get("/N", 0))
+                return n if n in (1, 3, 4) else None
+            return DIRECT_SPACES.get(family)
+    except Exception:
+        pass
+    return None
+
+
+def darken_instructions(insts, resources):
+    """Invert every grey fill/stroke colour set in `insts`.
+    Returns (new_instructions, colours_changed)."""
+    fill_n, stroke_n = 1, 1  # the initial colour space is DeviceGray
+    stack, out, changed = [], [], 0
+    for inst in insts:
+        if isinstance(inst, ContentStreamInlineImage):
+            out.append(inst)
+            continue
+        op = str(inst.operator)
+        if op == "q":
+            stack.append((fill_n, stroke_n))
+        elif op == "Q":
+            if stack:
+                fill_n, stroke_n = stack.pop()
+        elif op == "cs":
+            fill_n = _space_components(inst.operands[0], resources)
+        elif op == "CS":
+            stroke_n = _space_components(inst.operands[0], resources)
+        elif op in DIRECT_COLOR_OPS or op in SPACE_COLOR_OPS:
+            if op in DIRECT_COLOR_OPS:
+                expected = DIRECT_COLOR_OPS[op]
+                if op.islower():
+                    fill_n = expected
+                else:
+                    stroke_n = expected
+            else:
+                expected = fill_n if op.islower() else stroke_n
+            try:
+                vals = [float(v) for v in inst.operands]
+            except Exception:
+                vals = None  # pattern name or other non-numeric operand
+            if expected and vals is not None and len(vals) == expected:
+                new = _invert_neutral(vals)
+                if new is not None:
+                    inst = ContentStreamInstruction([_rnd4(v) for v in new], inst.operator)
+                    changed += 1
+        out.append(inst)
+    return out, changed
+
+
+def dark_prefix(page):
+    """Instructions that paint the page black and make the default ink white."""
+    x0, y0, x1, y1 = [float(v) for v in page.mediabox]
+    I, O = ContentStreamInstruction, Operator
+    return [
+        I([], O("q")),
+        I([0], O("g")),
+        I([_rnd4(min(x0, x1)), _rnd4(min(y0, y1)), _rnd4(abs(x1 - x0)), _rnd4(abs(y1 - y0))], O("re")),
+        I([], O("f")),
+        I([], O("Q")),
+        I([1], O("g")),   # PDF's default ink is black: make it white
+        I([1], O("G")),
+    ]
+
+
+def darken_forms(resources, done):
+    """Apply the colour inversion inside form XObjects (recursively).
+    Returns the number of colours changed."""
+    changed = 0
+    if resources is None:
+        return 0
+    for _, xo in resources.get("/XObject", {}).items():
+        try:
+            if xo.get("/Subtype") != "/Form" or xo.objgen in done:
+                continue
+            done.add(xo.objgen)
+            res = xo.get("/Resources", resources)
+            new, n = darken_instructions(pikepdf.parse_content_stream(xo), res)
+            xo.write(pikepdf.unparse_content_stream(new))
+            changed += n + darken_forms(res, done)
+        except Exception:
+            continue  # unusual form: leave it as it is
+    return changed
+
+
+# ----------------------------------------------------------------------------
+# Reading .nebo files (MyScript's own note format, reverse-engineered on
+# Nebo 6.3 for Android; checked stroke by stroke against a Nebo PDF export)
+#
+#   .nebo = ZIP:  rel.json (page order) · pages/<id>/ink.bink (strokes)
+#                 pages/<id>/page.bdom (structure, images) · objects/ (images)
+#   ink.bink   = header, then records:
+#     0x80000000  compressed stroke: u64 µs, f32 x0, f32 y0 (mm), u16, u32 class,
+#                 u32 n, n×i16 dx, n×i16 dy (1/508 mm, cumulative), n×u8 pressure
+#     0x00000000  raw stroke: u64 µs, u32 class, u32 n, n×(f32 x, f32 y), n×f32 p, n×u32 t
+#                 (µs = 0: the frame of a pasted image, not drawn)
+#     0x00000001  shape: u64 µs, u32 class, 8 bytes, then a line (x1 y1 x2 y2, 44 bytes)
+#                 or an arc (cx cy rx ry phi start sweep, 56 bytes)
+#     0xff…       a deleted record leaves 4 bytes of 0xff (still counts as an index)
+#   then a transform table (ranges of record indices + 6 doubles a..f) and
+#   ".STYLE" records (ranges of record indices + CSS: color, pen width, brush;
+#   font-size / line-height belong to the recognized text, see below).
+# ----------------------------------------------------------------------------
+NEBO_SCALE = 508.0          # compressed deltas per mm
+NEBO_PAGE_W, NEBO_PAGE_H = 210.0, 297.0
+NEBO_INK_FACTOR = 0.72      # FountainPen outline ≈ 0.72 × nominal width (measured on a Nebo export)
+NEBO_DEFAULT_STYLE = {"color": "#000000ff", "-myscript-pen-width": "0.625"}  # style.css .smartpen
+NEBO_HIGHLIGHTER_WIDTH = 5.0  # mm; style.css .component-brush (-myscript-pen-brush: Highlighter)
+NEBO_HIGHLIGHTER_TILT = 20.0  # degrees: the chisel tip leans this far from vertical, top to the right
+                              # (measured on Nebo's screen: bands 4.7 mm high = 5 mm × cos 20°)
+_C_FLAG, _R_FLAG, _S_FLAG = 0x80000000, 0x00000000, 0x00000001
+_ARC_CLASS, _LINE_CLASS = 0x0c26, 0x0c27
+
+
+def _ts_ok(ts):
+    return ts == 0 or 1e15 < ts < 3e15
+
+
+def _bink_valid(d, p):
+    if p + 30 > len(d):
+        return False
+    flags = struct.unpack_from("<I", d, p)[0]
+    if flags == _C_FLAG:
+        ts, x, y, _a, _cls, n = struct.unpack_from("<QffHII", d, p + 4)
+        return (_ts_ok(ts) and 0 < n < 200000 and p + 30 + 5 * n <= len(d)
+                and -2000 < x < 5000 and -2000 < y < 100000)
+    if flags == _R_FLAG:
+        ts, cls, n = struct.unpack_from("<QII", d, p + 4)
+        return _ts_ok(ts) and 0 < n < 200000 and p + 20 + 16 * n <= len(d) and 3000 <= cls < 4000
+    if flags == _S_FLAG:
+        ts, cls = struct.unpack_from("<QI", d, p + 4)
+        return _ts_ok(ts) and 3000 <= cls < 4000
+    return False
+
+
+def _bink_records(d, p, limit=None):
+    """Records from offset p. Each gets 'sid', its index as used by styles/transforms."""
+    items, sid = [], 0
+    while p < len(d) and (limit is None or len(items) < limit):
+        if d[p] == 0xff:                       # deleted records: 4 bytes of 0xff each
+            q = p
+            while q < len(d) and d[q] == 0xff:
+                q += 1
+            sid += (q - p) // 4
+            p = q
+            continue
+        if not _bink_valid(d, p):
+            break
+        flags = struct.unpack_from("<I", d, p)[0]
+        if flags == _C_FLAG:
+            ts, x, y, _a, cls, n = struct.unpack_from("<QffHII", d, p + 4)
+            q = p + 30
+            dx = struct.unpack_from(f"<{n}h", d, q)
+            dy = struct.unpack_from(f"<{n}h", d, q + 2 * n)
+            pts, cx, cy = [], x, y
+            for i in range(n):
+                cx += dx[i] / NEBO_SCALE
+                cy += dy[i] / NEBO_SCALE
+                pts.append((cx, cy))
+            items.append({"type": "stroke", "ts": ts, "pts": pts, "sid": sid})
+            p = q + 5 * n
+        elif flags == _R_FLAG:
+            ts, cls, n = struct.unpack_from("<QII", d, p + 4)
+            xy = struct.unpack_from(f"<{2 * n}f", d, p + 20)
+            items.append({"type": "stroke", "ts": ts, "pts": list(zip(xy[0::2], xy[1::2])), "sid": sid})
+            p += 20 + 16 * n
+        else:
+            ts, cls = struct.unpack_from("<QI", d, p + 4)
+            f = struct.unpack_from("<7f", d, p + 24)
+
+            def score(nxt):
+                if nxt == len(d):
+                    return 2
+                if nxt > len(d):
+                    return 0
+                return 2 if _bink_valid(d, nxt) else (1 if d[nxt] == 0xff else 0)
+            s_line, s_arc = score(p + 44), score(p + 56)
+            if not s_line and not s_arc:
+                break
+            if cls == _ARC_CLASS and s_arc:
+                is_arc = True
+            elif cls == _LINE_CLASS and s_line:
+                is_arc = False
+            else:
+                is_arc = s_arc > s_line
+            if is_arc:
+                cx, cy, rx, ry, phi, start, sweep = f
+                n = max(8, int(abs(sweep) * max(abs(rx), abs(ry)) / 0.5))
+                pts = []
+                for i in range(n + 1):
+                    t = start + sweep * i / n
+                    ex, ey = rx * math.cos(t), ry * math.sin(t)
+                    pts.append((cx + ex * math.cos(phi) - ey * math.sin(phi),
+                                cy + ex * math.sin(phi) + ey * math.cos(phi)))
+                items.append({"type": "shape", "ts": ts, "pts": pts, "sid": sid})
+                p += 56
+            else:
+                items.append({"type": "shape", "ts": ts, "pts": [(f[0], f[1]), (f[2], f[3])], "sid": sid})
+                p += 44
+        sid += 1
+    return items, p
+
+
+def _bink_parse(d):
+    """All drawable records of an ink.bink, and the offset where they end. The header
+    has variable-length parts, so try each plausible start and keep the longest parse."""
+    best, best_n = None, 0
+    for off in range(16, min(len(d), 1024)):
+        if d[off] == 0xff:
+            if d[off - 1] == 0xff or d[off:off + 4] != b"\xff\xff\xff\xff":
+                continue
+        elif not _bink_valid(d, off):
+            continue
+        n = len(_bink_records(d, off, limit=50)[0])
+        if n > best_n:
+            best, best_n = off, n
+            if n >= 50:
+                break
+    if best is None:
+        return [], len(d)
+    return _bink_records(d, best)
+
+
+def _bink_transforms(d, p):
+    """Transform table after the records: [u32 n][n ranges][6 f64 a..f], repeated."""
+    out = []
+    while p + 4 <= len(d):
+        n = struct.unpack_from("<I", d, p)[0]
+        if not 0 < n < 10000 or p + 4 + 16 * n + 48 > len(d):
+            break
+        q, rngs = p + 4, []
+        for _ in range(n):
+            kind, a, mark, _pt, b = struct.unpack_from("<IIHHI", d, q)
+            if kind != 3 or mark != 0xff05 or b < a:
+                return out
+            rngs.append((a, b))
+            q += 16
+        m = struct.unpack_from("<6d", d, q)
+        if not all(math.isfinite(v) and abs(v) < 1e5 for v in m):
+            break
+        out.append((rngs, m))
+        p = q + 48
+    return out
+
+
+def _bink_styles(d, p, want=None):
+    """'.STYLE' records after the strokes, in file order: (ranges, {css props}).
+    By default only the ink properties (color, -myscript-pen-*); `want` picks others."""
+    out = []
+    for m in re.finditer(re.escape(b"\x06\x00\x00\x00.STYLE"), d[p:]):
+        q = p + m.start() + 10
+        if q + 4 > len(d):
+            continue
+        cnt = struct.unpack_from("<I", d, q)[0]
+        q += 4
+        if not 0 < cnt < 100000 or q + 16 * cnt + 4 > len(d):
+            continue
+        rngs, ok = [], True
+        for _ in range(cnt):
+            kind, a, mark, _pt, b = struct.unpack_from("<IIHHI", d, q)
+            q += 16
+            if kind != 3 or mark != 0xff05:
+                ok = False
+                break
+            rngs.append((a, b))
+        if not ok:
+            continue
+        ln = struct.unpack_from("<I", d, q)[0]
+        css = d[q + 4:q + 4 + ln].decode("utf-8", "replace").strip('"')
+        props = {}
+        for part in css.split(";"):
+            if ":" in part:
+                k, v = part.split(":", 1)
+                k = k.strip()
+                if (k in want) if want else (k == "color" or k.startswith("-myscript-pen")):
+                    props[k] = v.strip()
+        if props:
+            out.append((rngs, props))
+    return out
+
+
+def _bdom_strings(b):
+    p, strs = 6, []
+    while p + 4 <= len(b):
+        ln = struct.unpack_from("<I", b, p)[0]
+        s = b[p + 4:p + 4 + ln]
+        if ln > 300 or not all(32 <= c < 127 for c in s):
+            break
+        strs.append(s.decode())
+        p += 4 + ln
+    return strs
+
+
+def _bdom_attrs(b, strs, start, stop):
+    """Tagged attributes in b[start:stop]: 0x0a f32, 0x05 f64, 0x01/0x02 strings."""
+    out, p, stop = {}, max(start, 0), min(stop, len(b) - 9)
+    while p < stop:
+        k, t = struct.unpack_from("<I", b, p)[0], b[p + 4]
+        if k < len(strs):
+            if t == 0x0a:
+                out.setdefault(strs[k], struct.unpack_from("<f", b, p + 5)[0])
+                p += 9
+                continue
+            if t == 0x05 and p + 13 <= len(b):
+                out.setdefault(strs[k], struct.unpack_from("<d", b, p + 5)[0])
+                p += 13
+                continue
+            if t in (1, 2):
+                ln = struct.unpack_from("<I", b, p + 5)[0]
+                if ln < 4096 and p + 9 + ln <= len(b):
+                    try:
+                        out.setdefault(strs[k], b[p + 9:p + 9 + ln].decode())
+                        p += 9 + ln
+                        continue
+                    except UnicodeDecodeError:
+                        pass
+        p += 1
+    return out
+
+
+def _bdom_images(b):
+    """Pasted images of a page: file name, rectangle (mm) and transform."""
+    strs, res = _bdom_strings(b), []
+    for m in re.finditer(rb"ImageId\d+\.(?:png|jpg|jpeg)", b):
+        a = _bdom_attrs(b, strs, m.start() - 9, m.end() + 400)
+        mat, tr = None, a.get("transform")
+        if tr:
+            for t in re.finditer(re.escape(tr.encode()), b):
+                aa = _bdom_attrs(b, strs, t.end(), t.end() + 120)
+                if all(isinstance(aa.get(k), float) for k in "abcdef"):
+                    mat = tuple(aa[k] for k in "abcdef")
+                    break
+        if a.get("width") and a.get("height"):
+            res.append({"file": m.group().decode(), "x": a.get("x", 0.0), "y": a.get("y", 0.0),
+                        "w": a["width"], "h": a["height"], "m": mat or (1, 0, 0, 0, 1, 0)})
+    return res
+
+
+# ----------------------------------------------------------------------------
+# Recognized text of a .nebo: the invisible text layer (select, copy, search)
+#
+#   page.bdom is a binary XML tree after its string table:
+#     ff 03 <u32 name> <u32 ns>      opens an element, followed by its attributes:
+#     00 <u32 name> <u8 type> <val>  (1/2 string u32 len + utf-8, 3 none, 4 u64, 5 f64,
+#                                     6 u8, 7 u32, 8 i32, 9 i64, 0x0a f32)
+#     ff 01 <u32 len> <utf-8>        text node; it also closes its element
+#     ff                             (not followed by 01/03) closes an element
+#   textField > textResult is MyScript's result:
+#     text > word(ref, selected) -> wordSegmentList > wordSegment(range) > wordCandidate[selected]
+#       > char(ref, selected)    -> charSegmentList > charSegment(range, line) > charCandidate[selected] > "x"
+#     lines > line(y = baseline in mm, h)
+#   Ranges are strokes and points: "[12:0,14:37$]" = stroke 12 point 0 to stroke 14 point 37
+#   ($ = last point), "U" joins parts, "]a:p,b:q[" is empty (a space or a line break).
+#   Font size of a block = its last ".STYLE font-size" (mm) in ink.bink, else
+#   DWLineGap / line-height. Nebo writes one Tm per character: x and width from the ink,
+#   y = baseline, render mode 3 (invisible). Blocks go in order of their first stroke.
+# ----------------------------------------------------------------------------
+NEBO_TEXT_PAD = 0.25          # mm before the first / after the last letter of a word (fits Nebo's PDF)
+NEBO_TEXT_SPACE = 0.25        # width of a space × font size (Roboto: 0.248)
+NEBO_TEXT_MAX_DRIFT = 6.0     # mm; a baseline farther than this from its ink is put back on the ink
+NEBO_TEXT_INK_TO_BASE = 1.6   # mm; usual distance from the middle of the ink down to the baseline
+# Embedded TrueType font whose only glyph is a plain box (descent to ascent). Text in
+# render mode 3 is never drawn; the box gives each character its selection area (pdfium,
+# used by Chrome, ignores glyphs without an outline). The characters come from the
+# ToUnicode map. zlib + base64, 272 bytes.
+_GLYPHLESS_TTF = (
+    "eNpjYGRgYGBjcGBgYlBIz6lMazm44T5Q5AcQS2WkJqYYNs7oBrJzgNgsAyjA3sn0DcheAsQqGbkl"
+    "FcwvGEAARLLl5CcnMvCC+R9A/NzEigIGFqDpDAwngFiBAWQXEG9e0nApnt/mKwMzRPdzR60GBP2f"
+    "h/kF83wglxnoJggA6mGe/58HSILVA0lGBlTACBZhAtoGkWFCk4fqhAJeiJlQm5gZGEQFFQWZX3xh"
+    "mfw7l4GBAQCO1y2o")
+_BDOM_FIXED = {0x04: ("<Q", 8), 0x05: ("<d", 8), 0x06: ("<B", 1), 0x07: ("<I", 4),
+               0x08: ("<i", 4), 0x09: ("<q", 8), 0x0a: ("<f", 4)}
+_NEBO_RANGE = re.compile(r"([\[\]])(\d+):([\d.]+),(\d+):([\d.]+)\$?([\[\]])")
+
+
+def _bdom_tree(b):
+    """page.bdom as nested dicts {"tag", "a": attributes, "k": children (dicts or str)}."""
+    strs = _bdom_strings(b)
+    p = 6 + sum(4 + len(s) for s in strs)
+    root = {"tag": None, "a": {}, "k": []}
+    stack, n = [root], len(b)
+    i = b.find(b"\xff\x03", p)
+    if i < 0:
+        return root
+    while i < n:
+        if b[i] != 0xff:
+            raise ValueError(f"page.bdom: unexpected byte at {i}")
+        t = b[i + 1] if i + 1 < n else 0xff
+        if t == 0x03:
+            name = struct.unpack_from("<I", b, i + 2)[0]
+            el = {"tag": strs[name] if name < len(strs) else None, "a": {}, "k": []}
+            stack[-1]["k"].append(el)
+            stack.append(el)
+            i += 10                                   # tag, name, namespace
+            while i < n and b[i] == 0x00:
+                k, typ = struct.unpack_from("<I", b, i + 1)[0], b[i + 5]
+                i += 6
+                if typ in (1, 2):
+                    ln = struct.unpack_from("<I", b, i)[0]
+                    v = b[i + 4:i + 4 + ln].decode("utf-8", "replace")
+                    i += 4 + ln
+                elif typ == 3:
+                    v = None
+                elif typ in _BDOM_FIXED:
+                    fmt, size = _BDOM_FIXED[typ]
+                    v = struct.unpack_from(fmt, b, i)[0]
+                    i += size
+                else:
+                    raise ValueError(f"page.bdom: attribute type {typ} at {i}")
+                if k < len(strs):
+                    el["a"][strs[k]] = v
+        elif t == 0x01:
+            ln = struct.unpack_from("<I", b, i + 2)[0]
+            stack[-1]["k"].append(b[i + 6:i + 6 + ln].decode("utf-8", "replace"))
+            i += 6 + ln
+            if len(stack) > 1:
+                stack.pop()                           # a text node closes its element
+        else:
+            if len(stack) > 1:
+                stack.pop()
+            i += 1
+    return root
+
+
+def _el_kids(el):
+    return [k for k in el["k"] if isinstance(k, dict)] if el else []
+
+
+def _el_find(el, tag):
+    out, stack = [], [el]
+    while stack:
+        e = stack.pop()
+        if e["tag"] == tag:
+            out.append(e)
+        stack.extend(reversed(_el_kids(e)))
+    return out
+
+
+def _el_pick(el, sel):
+    kids = _el_kids(el)
+    if not kids:
+        return None
+    return kids[sel] if isinstance(sel, int) and 0 <= sel < len(kids) else kids[0]
+
+
+def _nebo_range(s):
+    """'[a:p,b:q$]U...' -> [(stroke a, point p, stroke b, point q)]; empty parts dropped."""
+    out = []
+    for part in (s or "").split("U"):
+        m = _NEBO_RANGE.fullmatch(part)
+        if not m:
+            return []
+        o, a, p, b, q, c = m.groups()
+        if o == "]" and c == "[":
+            continue
+        out.append((int(a), int(float(p)), int(b), int(math.ceil(float(q)))))
+    return out
+
+
+def _range_points(ink, rng):
+    pts = []
+    for a, p, b, q in rng:
+        for s in range(a, b + 1):
+            P = ink.get(s)
+            if P:
+                pts.extend(P[p if s == a else 0:q + 1 if s == b else len(P)])
+    return pts
+
+
+def _bink_line_gaps(d, p):
+    """DWLineGap (mm) of each text block, from the JSON in the DIAGRAM records."""
+    import json
+    gaps = {}
+    for m in re.finditer(rb'\{\s*"DW', d[p:]):
+        q = p + m.start()
+        ln = struct.unpack_from("<I", d, q - 4)[0] if q >= 4 else 0
+        try:
+            j = json.loads(d[q:q + ln].decode("utf-8"))
+        except Exception:
+            continue
+        name = str(j.get("DWContentFieldName", "")).split("/")[-1]
+        if name and isinstance(j.get("DWLineGap"), (int, float)):
+            gaps[name] = float(j["DWLineGap"])
+    return gaps
+
+
+def _nebo_text(bdom, ink, raw_ink, d, end):
+    """Recognized text of a page, in reading order: a list of blocks
+    {"first": stroke, "lang": "xx-YY", "size": mm, "glyphs": [(text, x0, x1, baseline)]}
+    in mm; x1 is None for a space."""
+    root = _bdom_tree(bdom)
+    fonts = [(r, v["font-size"]) for r, v in _bink_styles(d, end, want=("font-size",))]
+    heights = [(r, v["line-height"]) for r, v in _bink_styles(d, end, want=("line-height",))]
+    gaps = None
+    blocks = []
+    for tf in _el_find(root, "textField"):
+        res = next(iter(_el_find(tf, "textResult")), None)
+        parts = {k["tag"]: k for k in _el_kids(res)}
+        if not parts.get("text") or not parts.get("lines"):
+            continue
+        words = {w["a"].get("range"): w for w in _el_kids(parts.get("wordSegmentList"))}
+        chars = {c["a"].get("range"): c for c in _el_kids(parts.get("charSegmentList"))}
+        lines = [ln["a"] for ln in _el_kids(parts["lines"])]
+        conf = next((k for k in _el_kids(tf) if k["tag"] == "conf"), None)
+        lang = re.sub(r"[^A-Za-z-]", "", str((conf or {"a": {}})["a"].get("bundle") or "").replace("_", "-"))
+
+        glyphs, word, line_ink, first, start = [], [], {}, None, None
+
+        def flush():
+            if not word:
+                return
+            b = [word[0][1] - NEBO_TEXT_PAD]
+            b += [(word[i - 1][2] + word[i][1]) / 2 for i in range(1, len(word))]
+            b.append(word[-1][2] + NEBO_TEXT_PAD)
+            for i in range(1, len(b)):
+                b[i] = max(b[i], b[i - 1])
+            glyphs.extend((ch, b[i], b[i + 1], ln) for i, (ch, _, _, ln) in enumerate(word))
+            word.clear()
+
+        for w in _el_kids(_el_pick(parts["text"], 0)):
+            wc = _el_pick(words.get(w["a"].get("ref")), w["a"].get("selected", 0))
+            for c in _el_kids(wc):
+                cs = chars.get(c["a"].get("ref"))
+                cc = _el_pick(cs, c["a"].get("selected", 0))
+                if cc is None:
+                    continue
+                # like Nebo: no characters outside the BMP (MyScript's emoji guesses)
+                ch = "".join(k for k in cc["k"] if isinstance(k, str))
+                ch = "".join(x for x in ch if x != "️" and ord(x) <= 0xffff)
+                rng = _nebo_range(cs["a"].get("range"))
+                ln = cs["a"].get("line")
+                if rng:
+                    lo = min(r[0] for r in rng)
+                    first = lo if first is None else min(first, lo)
+                if not ch.strip():
+                    flush()
+                    if " " in ch and glyphs and glyphs[-1][2] is not None:
+                        glyphs.append((" ", glyphs[-1][2], None, glyphs[-1][3]))
+                    continue
+                pts = _range_points(ink, rng)
+                if not pts or not isinstance(ln, int) or not 0 <= ln < len(lines):
+                    continue
+                if start is None:
+                    start = rng[0][0]
+                if word and word[-1][3] != ln:
+                    flush()
+                xs, ys = [q[0] for q in pts], [q[1] for q in pts]
+                word.append((ch, min(xs), max(xs), ln))
+                raw = _range_points(raw_ink, rng) or pts
+                line_ink.setdefault(ln, []).append(
+                    ((min(ys) + max(ys)) / 2, (min(q[1] for q in raw) + max(q[1] for q in raw)) / 2))
+        flush()
+        if not any(g[2] is not None for g in glyphs):
+            continue
+
+        base = {}
+        for ln, v in line_ink.items():
+            mid = sorted(t for t, _ in v)[len(v) // 2]
+            moved = sorted(t - r for t, r in v)[len(v) // 2]   # block moved after recognition
+            y = lines[ln].get("y")
+            y = (float(y) + moved) if isinstance(y, (int, float)) else mid + NEBO_TEXT_INK_TO_BASE
+            if abs(y - mid) > NEBO_TEXT_MAX_DRIFT:
+                y = mid + NEBO_TEXT_INK_TO_BASE
+            base[ln] = y
+
+        size = None
+        for rngs, v in fonts:
+            if any(a <= start <= b for a, b in rngs):
+                size = v
+        try:
+            size = float(size)
+        except (TypeError, ValueError):
+            size = None
+        if not size or size <= 0:
+            if gaps is None:
+                gaps = _bink_line_gaps(d, end)
+            lh = 1.7
+            for rngs, v in heights:
+                if any(a <= start <= b for a, b in rngs):
+                    try:
+                        lh = float(v)
+                    except ValueError:
+                        pass
+            gap = gaps.get(tf["a"].get("id"))
+            if gap and lh > 0:
+                size = gap / lh
+            else:
+                hs = sorted(float(ln.get("h") or 0) for ln in lines)
+                size = max(hs[len(hs) // 2] * 1.9, 1.0)
+        blocks.append({"first": first, "lang": lang, "size": size,
+                       "glyphs": [(t, x0, x1, base[ln]) for t, x0, x1, ln in glyphs]})
+    blocks.sort(key=lambda bl: bl["first"])
+    return blocks
+
+
+class _TextFont:
+    """One invisible CID font for the whole PDF: each distinct character gets a CID;
+    ToUnicode maps it back (so accents, Greek and symbols copy correctly)."""
+
+    def __init__(self, pdf):
+        self.pdf, self.cids = pdf, {}
+        self.font = pdf.make_indirect(pikepdf.Dictionary(
+            Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type0,
+            BaseFont=pikepdf.Name("/NeboText"), Encoding=pikepdf.Name("/Identity-H")))
+
+    def cid(self, text):
+        c = self.cids.get(text)
+        if c is None and len(self.cids) < 0xfffe:
+            c = self.cids[text] = len(self.cids) + 1
+        return c
+
+    def finish(self):
+        import base64
+        import zlib
+        pdf = self.pdf
+        ttf = zlib.decompress(base64.b64decode(_GLYPHLESS_TTF))
+        ff = pikepdf.Stream(pdf, ttf)
+        ff.Length1 = len(ttf)
+        desc = pikepdf.Dictionary(
+            Type=pikepdf.Name.FontDescriptor, FontName=pikepdf.Name("/NeboText"), Flags=4,
+            FontBBox=[0, -244, 1000, 927], ItalicAngle=0, Ascent=927, Descent=-244,
+            CapHeight=711, StemV=80, FontFile2=ff)
+        n = len(self.cids) + 1
+        cidfont = pikepdf.Dictionary(
+            Type=pikepdf.Name.Font, Subtype=pikepdf.Name.CIDFontType2,
+            BaseFont=pikepdf.Name("/NeboText"),
+            CIDSystemInfo=pikepdf.Dictionary(Registry=pikepdf.String("Adobe"),
+                                             Ordering=pikepdf.String("Identity"), Supplement=0),
+            FontDescriptor=desc, DW=1000,
+            CIDToGIDMap=pikepdf.Stream(pdf, b"\x00\x01" * n))   # every CID -> the empty glyph
+        items = sorted((c, t) for t, c in self.cids.items())
+        cmap = ["/CIDInit /ProcSet findresource begin", "12 dict begin", "begincmap",
+                "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def",
+                "/CMapName /Adobe-Identity-UCS def", "/CMapType 2 def",
+                "1 begincodespacerange", "<0000> <FFFF>", "endcodespacerange"]
+        for k in range(0, len(items), 100):
+            chunk = items[k:k + 100]
+            cmap.append(f"{len(chunk)} beginbfchar")
+            cmap += [f"<{c:04X}> <{t.encode('utf-16-be').hex().upper()}>" for c, t in chunk]
+            cmap.append("endbfchar")
+        cmap += ["endcmap", "CMapName currentdict /CMap defineresource pop", "end", "end"]
+        self.font.DescendantFonts = [cidfont]
+        self.font.ToUnicode = pikepdf.Stream(pdf, "\n".join(cmap).encode())
+
+
+def _num(v, nd=2):
+    s = f"{v:.{nd}f}".rstrip("0").rstrip(".")
+    return "0" if s in ("-0", "") else s
+
+
+def _text_ops(blocks, font, page_h_mm):
+    """Content-stream lines for the invisible text (PDF points, outside the mm transform)."""
+    # Each character is one glyph whose width is set with Tz (horizontal scaling), so that
+    # it covers its own ink. Letters of a word touch, and a Tj moves the pen by exactly its
+    # glyph's width, so only the first letter of each word needs a Td. (Nebo writes a full
+    # Tm per character; the result is the same, at less than half the size.)
+    mm = 72 / 25.4
+    ops, count = [], 0
+    for bl in blocks:
+        size = float(_num(bl["size"] * mm, 3))
+        lang = f"<</Lang ({bl['lang']})>>" if bl["lang"] else "<<>>"
+        ops.append(f"/Span {lang} BDC BT /T0 {_num(size, 3)} Tf 3 Tr")
+        lx = ly = 0.0               # start of the current text line (set by Td)
+        pen = None                  # where the last Tj left the pen
+        for text, x0, x1, y in bl["glyphs"]:
+            cid = font.cid(text)
+            if cid is None:
+                continue
+            X, Y = x0 * mm, (page_h_mm - y) * mm
+            w = (x1 - x0) * mm if x1 is not None else NEBO_TEXT_SPACE * size
+            tz = float(_num(max(w / size * 100, 0.1), 1))
+            op = ""
+            if pen is None or abs(X - pen) > 0.1 or abs(Y - ly) > 0.06:
+                dx, dy = _num(X - lx, 1), _num(Y - ly, 1)
+                lx, ly = lx + float(dx), ly + float(dy)
+                op, pen = f"{dx} {dy} Td ", lx
+            ops.append(f"{op}{_num(tz, 1)} Tz<{cid:04X}>Tj")
+            pen += size * tz / 100
+            count += 1
+        ops.append("ET EMC")
+    return ops, count
+
+
+def _nebo_image(pdf, raw, name):
+    from PIL import Image
+    im = Image.open(io.BytesIO(raw))
+    if name.lower().endswith((".jpg", ".jpeg")) and im.mode in ("RGB", "L"):
+        s = pikepdf.Stream(pdf, raw)
+        s.Filter = pikepdf.Name.DCTDecode
+    else:
+        smask = None
+        if im.mode in ("RGBA", "LA", "P", "PA"):
+            im = im.convert("RGBA")
+            alpha = im.getchannel("A")
+            if alpha.getextrema() != (255, 255):
+                smask = pikepdf.Stream(pdf, alpha.tobytes())
+                smask.Type, smask.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
+                smask.Width, smask.Height = im.size
+                smask.ColorSpace, smask.BitsPerComponent = pikepdf.Name.DeviceGray, 8
+            im = im.convert("RGB")
+        elif im.mode not in ("RGB", "L"):
+            im = im.convert("RGB")
+        s = pikepdf.Stream(pdf, im.tobytes())
+        if smask is not None:
+            s.SMask = smask
+    s.Type, s.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
+    s.Width, s.Height = im.size
+    s.ColorSpace = pikepdf.Name.DeviceGray if im.mode == "L" else pikepdf.Name.DeviceRGB
+    s.BitsPerComponent = 8
+    return s
+
+
+def _chisel_path(pts, width, tilt=NEBO_HIGHLIGHTER_TILT):
+    """Highlighter stroke as Nebo draws it: the area swept by a flat chisel tip (a segment
+    `width` long, tilted `tilt` degrees from vertical) moving along the points. Each step
+    is a parallelogram; all are wound the same way and filled once (nonzero), so the
+    union gets the transparency only once. Coordinates in mm, y pointing down."""
+    t = math.radians(tilt)
+    sx, sy = width / 2 * math.sin(t), -width / 2 * math.cos(t)
+    if len(pts) == 1:
+        pts = [pts[0], (pts[0][0] + 0.05, pts[0][1])]      # a dot: a thin band
+    out = []
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        q = [(x0 + sx, y0 + sy), (x1 + sx, y1 + sy), (x1 - sx, y1 - sy), (x0 - sx, y0 - sy)]
+        area = sum(q[i][0] * q[i - 1][1] - q[i - 1][0] * q[i][1] for i in range(4))
+        if abs(area) < 1e-6:
+            continue                                        # moving along the tip: no area
+        if area < 0:
+            q.reverse()
+        out.append(" ".join(f"{_mm(x)} {_mm(y)} {op}" for (x, y), op in zip(q, "mlll")) + " h")
+    return (" ".join(out) + " f") if out else ""
+
+
+def _css_color(c):
+    c = c.strip().lstrip("#")
+    try:
+        r, g, b = (int(c[i:i + 2], 16) / 255 for i in (0, 2, 4))
+        a = int(c[6:8], 16) / 255 if len(c) >= 8 else 1.0
+    except ValueError:
+        r, g, b, a = 0.0, 0.0, 0.0, 1.0
+    return r, g, b, a
+
+
+def _mm(v):
+    s = f"{v:.2f}".rstrip("0").rstrip(".")
+    return "0" if s in ("-0", "") else s
+
+
+def _nebo_page(pdf, zf, pid, eps_mm, text_font=None):
+    """One PDF page (dictionary) for a .nebo page, and the number of characters in its
+    invisible text layer (None if that layer couldn't be read). Strokes are written in mm."""
+    d = zf.read(f"pages/{pid}/ink.bink")
+    items, end = _bink_parse(d)
+    xforms = _bink_transforms(d, end)
+    styles = {}
+    for rngs, props in _bink_styles(d, end):
+        for a, b in rngs:
+            for i in range(a, b + 1):
+                styles.setdefault(i, {}).update(props)
+
+    mm = 72 / 25.4
+    res = pikepdf.Dictionary()
+    ops = [f"q {mm:.6f} 0 0 {-mm:.6f} 0 {NEBO_PAGE_H * mm:.4f} cm 1 J 1 j"]
+
+    try:
+        bdom = zf.read(f"pages/{pid}/page.bdom")
+    except KeyError:
+        bdom = None
+    imgs = _bdom_images(bdom) if bdom else []
+    for k, im in enumerate(imgs):
+        try:
+            raw = zf.read(f"objects/{im['file']}")
+            xo = _nebo_image(pdf, raw, im["file"])
+        except Exception:
+            continue
+        if "/XObject" not in res:
+            res["/XObject"] = pikepdf.Dictionary()
+        res["/XObject"][f"/Im{k}"] = xo
+        a, b, c, dd, e, f = im["m"]
+        ops.append(f"q {a:.6f} {dd:.6f} {b:.6f} {e:.6f} {c:.4f} {f:.4f} cm "
+                   f"{im['w']:.4f} 0 0 {-im['h']:.4f} {im['x']:.4f} {im['y'] + im['h']:.4f} cm /Im{k} Do Q")
+
+    alphas, cur = {}, None
+    ink, raw_ink = {}, {}      # points per record index, after / before transforms (text layer)
+    hl_ops, hl_cur = [], None  # highlighter layer
+    ink_start = len(ops)
+    for it in items:
+        if it["type"] == "stroke" and it["ts"] == 0:
+            continue                                    # frame of a pasted image
+        own = styles.get(it["sid"], {})
+        st = dict(NEBO_DEFAULT_STYLE)
+        st.update(own)
+        r, g, b, alpha = _css_color(st.get("color", "#000000ff"))
+        try:
+            width = float(st.get("-myscript-pen-width", 0.625))
+        except ValueError:
+            width = 0.625
+        brush = st.get("-myscript-pen-brush", "")
+        chisel = (alpha < 0.99 and "-myscript-pen-width" not in own) or brush.startswith("Highlighter")
+        if chisel:
+            width = NEBO_HIGHLIGHTER_WIDTH if "-myscript-pen-width" not in own else width
+        elif it["type"] == "stroke":
+            width *= NEBO_INK_FACTOR
+        pts = it["pts"]
+        for rngs, m in xforms:
+            if any(a0 <= it["sid"] <= b0 for a0, b0 in rngs):
+                pts = [(m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]) for x, y in pts]
+        ink[it["sid"]], raw_ink[it["sid"]] = pts, it["pts"]
+        key = (round(r, 3), round(g, 3), round(b, 3), round(alpha, 3), 0 if chisel else round(width, 3))
+        # highlighter strokes go to their own layer, under the ink (as Nebo shows them)
+        layer, prev = (hl_ops, hl_cur) if chisel else (ops, cur)
+        if key != prev:
+            if chisel:                                  # highlighter: filled shape, no line width
+                cmd = f"{_mm(r)} {_mm(g)} {_mm(b)} rg"
+            else:
+                cmd = f"{_mm(r)} {_mm(g)} {_mm(b)} RG {_mm(width)} w"
+            if (prev[3] if prev else 1.0) != key[3]:
+                if key[3] not in alphas:
+                    alphas[key[3]] = f"/GA{len(alphas)}"
+                    if "/ExtGState" not in res:
+                        res["/ExtGState"] = pikepdf.Dictionary()
+                    res["/ExtGState"][alphas[key[3]]] = \
+                        pikepdf.Dictionary(Type=pikepdf.Name.ExtGState, CA=key[3], ca=key[3])
+                cmd += f" {alphas[key[3]]} gs"
+            layer.append(cmd)
+            if chisel:
+                hl_cur = key
+            else:
+                cur = key
+        if len(pts) > 2 and eps_mm > 0:
+            xs, ys = [q[0] for q in pts], [q[1] for q in pts]
+            if max(xs) - min(xs) >= SMALL_SHAPE_FACTOR * eps_mm or max(ys) - min(ys) >= SMALL_SHAPE_FACTOR * eps_mm:
+                pts = douglas_peucker(pts, eps_mm)
+        if chisel:
+            hl_ops.append(_chisel_path(pts, width))
+            continue
+        seg = [f"{_mm(pts[0][0])} {_mm(pts[0][1])} m"]
+        seg += [f"{_mm(x)} {_mm(y)} l" for x, y in (pts[1:] if len(pts) > 1 else pts)]
+        ops.append(" ".join(seg) + " S")
+    if hl_ops:
+        ops[ink_start:ink_start] = ["q"] + hl_ops + ["Q"]
+    ops.append("Q")
+
+    chars = 0
+    if text_font is not None and bdom:
+        try:
+            blocks = _nebo_text(bdom, ink, raw_ink, d, end)
+            text, chars = _text_ops(blocks, text_font, NEBO_PAGE_H)
+        except Exception:
+            text, chars = [], None           # unreadable recognition data: page without text
+        if text:
+            res["/Font"] = pikepdf.Dictionary(T0=text_font.font)
+            ops += text
+    page = pikepdf.Dictionary(Type=pikepdf.Name.Page,
+                              MediaBox=[0, 0, round(NEBO_PAGE_W * mm, 3), round(NEBO_PAGE_H * mm, 3)],
+                              Resources=res, Contents=pdf.make_stream("\n".join(ops).encode()))
+    return page, chars
+
+
+def nebo_to_pdf(src, dst, eps_pt, text=True):
+    """Convert a .nebo notebook to a vector PDF, with Nebo's invisible recognized-text
+    layer unless text=False. Returns (pages, text characters, pages whose text couldn't be read)."""
+    import json
+    import zipfile
+    with zipfile.ZipFile(src) as zf:
+        order = list(json.loads(zf.read("rel.json"))["pages"].keys())
+        try:
+            title = json.loads(zf.read("meta.json")).get("pageTitle", "")
+        except Exception:
+            title = ""
+        pdf = pikepdf.new()
+        pdf.docinfo["/Title"] = title
+        pdf.docinfo["/Creator"] = "Nebo"
+        pdf.docinfo["/Producer"] = "nebo (converted from .nebo)"
+        font = _TextFont(pdf) if text else None
+        chars = failed = 0
+        for pid in order:
+            page, n = _nebo_page(pdf, zf, pid, eps_pt * PT_TO_MM, font)
+            pdf.pages.append(pikepdf.Page(page))
+            if n is None:
+                failed += 1
+            else:
+                chars += n
+        if font is not None and font.cids:
+            font.finish()
+        pdf.save(dst, compress_streams=True, object_stream_mode=pikepdf.ObjectStreamMode.generate)
+    return len(order), chars, failed
+
+
+def is_nebo_notebook(path):
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as zf:
+            names = set(zf.namelist())
+            return "rel.json" in names and any(n.endswith("ink.bink") for n in names)
+    except Exception:
+        return False
+
+
+# ----------------------------------------------------------------------------
+# Image downsampling (figures pasted into Nebo are often ~600 ppi)
+# ----------------------------------------------------------------------------
+def _mat_mul(m, n):
+    a, b, c, d, e, f = m
+    A, B, C, D, E, F = n
+    return [a * A + b * C, a * B + b * D, c * A + d * C, c * B + d * D,
+            e * A + f * C + E, e * B + f * D + F]
+
+
+def displayed_image_sizes(pdf):
+    """Largest size (in pt) at which each image XObject is drawn, keyed by objgen."""
+    sizes = {}
+    for page in pdf.pages:
+        xobjects = page.Resources.get("/XObject", {})
+        stack, ctm = [], [1, 0, 0, 1, 0, 0]
+        for inst in pikepdf.parse_content_stream(page, "q Q cm Do"):
+            op = str(inst.operator)
+            if op == "q":
+                stack.append(ctm)
+            elif op == "Q":
+                ctm = stack.pop() if stack else ctm
+            elif op == "cm":
+                ctm = _mat_mul([float(x) for x in inst.operands], ctm)
+            elif op == "Do":
+                xo = xobjects.get(inst.operands[0])
+                if xo is not None and xo.get("/Subtype") == "/Image":
+                    w, h = math.hypot(ctm[0], ctm[1]), math.hypot(ctm[2], ctm[3])
+                    pw, ph = sizes.get(xo.objgen, (0, 0))
+                    sizes[xo.objgen] = (max(pw, w), max(ph, h))
+    return sizes
+
+
+def _png_payload(pil_img):
+    """Encode with PIL's PNG writer and return the pieces a PDF image needs:
+    (flate_data, bits_per_component, colorspace_kind, palette_bytes, colors)."""
+    buf = io.BytesIO()
+    pil_img.save(buf, "PNG", optimize=True)
+    png = buf.getvalue()
+    i, idat, palette = 8, b"", b""
+    bit_depth = color_type = None
+    while i < len(png):
+        ln = int.from_bytes(png[i:i + 4], "big")
+        typ, body = png[i + 4:i + 8], png[i + 8:i + 8 + ln]
+        if typ == b"IHDR":
+            bit_depth, color_type = body[8], body[9]
+        elif typ == b"PLTE":
+            palette = body
+        elif typ == b"IDAT":
+            idat += body
+        i += 12 + ln
+    kind = {0: "gray", 2: "rgb", 3: "indexed"}.get(color_type)
+    colors = {"gray": 1, "rgb": 3, "indexed": 1}.get(kind)
+    return idat, bit_depth, kind, palette, colors
+
+
+def downsample_images(pdf, dpi):
+    """Resample images drawn above 1.3×dpi down to dpi. Figures become a
+    256-colour palette (no JPEG artefacts on text and thin lines); images that
+    would lose visible quality that way (photos) become high-quality JPEG.
+    Only replaces an image if the result is smaller.
+    Returns (images_changed, images_total, bytes_before, bytes_after)."""
+    from PIL import Image, ImageChops, ImageStat
+    sizes = displayed_image_sizes(pdf)
+    done, changed, before, after = set(), 0, 0, 0
+    for page in pdf.pages:
+        for _, img in page.Resources.get("/XObject", {}).items():
+            if img.get("/Subtype") != "/Image" or img.objgen in done:
+                continue
+            done.add(img.objgen)
+            if img.objgen not in sizes:
+                continue  # not drawn directly on a page (e.g. inside a form)
+            if "/SMask" in img or "/Mask" in img or img.get("/ImageMask", False) or "/Decode" in img:
+                continue  # transparency/masks: leave untouched
+            try:
+                pdfimg = pikepdf.PdfImage(img)
+                w_pt, h_pt = sizes[img.objgen]
+                if w_pt <= 0 or h_pt <= 0 or pdfimg.width / (w_pt / 72) < dpi * 1.3:
+                    continue
+                pil = pdfimg.as_pil_image()
+                if pil.mode not in ("RGB", "L"):
+                    continue
+                new_w = max(1, round(w_pt / 72 * dpi))
+                new_h = max(1, round(h_pt / 72 * dpi))
+                small = pil.resize((new_w, new_h), Image.LANCZOS)
+                raw = len(img.read_raw_bytes())
+
+                if small.mode == "L":
+                    data, bpc, kind, palette, colors = _png_payload(small)
+                    filt = pikepdf.Name.FlateDecode
+                else:
+                    quant = small.quantize(colors=256, method=Image.Quantize.MEDIANCUT,
+                                           dither=Image.Dither.NONE)
+                    err = sum(ImageStat.Stat(ImageChops.difference(small, quant.convert("RGB"))).mean) / 3
+                    if err <= 1.5:  # figure/diagram: palette is visually lossless
+                        data, bpc, kind, palette, colors = _png_payload(quant)
+                        filt = pikepdf.Name.FlateDecode
+                    else:           # photo-like: high-quality JPEG
+                        buf = io.BytesIO()
+                        small.save(buf, "JPEG", quality=90, optimize=True)
+                        data, kind, bpc = buf.getvalue(), "jpeg", 8
+                        filt = pikepdf.Name.DCTDecode
+                if kind is None or len(data) >= raw:
+                    continue
+
+                if kind == "jpeg":
+                    img.write(data, filter=filt)
+                    img.ColorSpace = pikepdf.Name.DeviceRGB
+                else:
+                    parms = pikepdf.Dictionary(Predictor=15, Colors=colors,
+                                               BitsPerComponent=bpc, Columns=new_w)
+                    img.write(data, filter=filt, decode_parms=parms)
+                    if kind == "indexed":
+                        img.ColorSpace = pikepdf.Array([pikepdf.Name.Indexed, pikepdf.Name.DeviceRGB,
+                                                        len(palette) // 3 - 1, pikepdf.String(palette)])
+                    else:
+                        img.ColorSpace = pikepdf.Name.DeviceGray if kind == "gray" else pikepdf.Name.DeviceRGB
+                img.Width, img.Height, img.BitsPerComponent = new_w, new_h, bpc
+                changed += 1
+                before += raw
+                after += len(data)
+            except Exception:
+                continue  # unusual image encoding: leave it as it is
+    return changed, len(done), before, after
+
+
+def shrink(src, dst, eps, decimals, image_dpi, dark=False, simplify=True):
+    """Compress `src` into `dst` (and/or make it dark).
+    Returns (points_before, points_after, image_stats or None, colours_inverted)."""
+    total_before = total_after = inverted = 0
+    image_stats = None
+    with pikepdf.open(src) as pdf:
+        for page in pdf.pages:
+            if simplify:
+                new, b, a = process_page(page, eps, decimals)
+                total_before += b
+                total_after += a
+            else:
+                new = list(pikepdf.parse_content_stream(page))
+            if dark:
+                new, n = darken_instructions(new, page.obj.get("/Resources"))
+                new = dark_prefix(page) + new
+                inverted += n
+            page.Contents = pdf.make_stream(pikepdf.unparse_content_stream(new))
+        if dark:
+            done = set()
+            for page in pdf.pages:
+                inverted += darken_forms(page.obj.get("/Resources"), done)
+        if image_dpi:
+            image_stats = downsample_images(pdf, image_dpi)
+        try:
+            pdf.remove_unreferenced_resources()
+        except Exception:
+            pass
+        out_dir = os.path.dirname(os.path.abspath(dst))
+        fd, tmp = tempfile.mkstemp(suffix=".pdf", dir=out_dir)
+        os.close(fd)
+        try:
+            pdf.save(
+                tmp,
+                compress_streams=True,
+                recompress_flate=True,
+                object_stream_mode=pikepdf.ObjectStreamMode.generate,
+                stream_decode_level=pikepdf.StreamDecodeLevel.generalized,
+            )
+            umask = os.umask(0)
+            os.umask(umask)
+            os.chmod(tmp, 0o666 & ~umask)  # normal permissions, not mkstemp's 0600
+            os.replace(tmp, dst)           # atomic write
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+    return total_before, total_after, image_stats, inverted
+
+
+# ----------------------------------------------------------------------------
+# Visual verification (optional, needs pypdfium2 and numpy)
+# ----------------------------------------------------------------------------
+def verify(original, compressed, scale=1.5, pixel_threshold=64):
+    """Render both files and return (worst_%_changed_pixels, page_number)."""
+    try:
+        import numpy as np
+        import pypdfium2 as pdfium
+    except ImportError:
+        raise RuntimeError("--verify needs:  pip install pypdfium2 numpy")
+    doc_a, doc_b = pdfium.PdfDocument(original), pdfium.PdfDocument(compressed)
+    try:
+        if len(doc_a) != len(doc_b):
+            return 100.0, 0
+        worst, worst_page = 0.0, 1
+        for i in range(len(doc_a)):
+            a = np.asarray(doc_a[i].render(scale=scale, grayscale=True).to_numpy(), dtype=np.int16)
+            b = np.asarray(doc_b[i].render(scale=scale, grayscale=True).to_numpy(), dtype=np.int16)
+            if a.shape != b.shape:
+                return 100.0, i + 1
+            pct = float((np.abs(a - b) > pixel_threshold).mean() * 100)
+            if pct > worst:
+                worst, worst_page = pct, i + 1
+        return worst, worst_page
+    finally:
+        doc_a.close()
+        doc_b.close()
+
+
+# ----------------------------------------------------------------------------
+# Helpers
+# ----------------------------------------------------------------------------
+def parse_size(text):
+    m = re.fullmatch(r"\s*([\d.,]+)\s*([kmg]?i?b?)?\s*", text, re.I)
+    if not m:
+        raise argparse.ArgumentTypeError(f"invalid size: {text!r} (e.g. 10MB, 500KB)")
+    num = float(m.group(1).replace(",", "."))
+    unit = (m.group(2) or "m").lower()[0]
+    return int(num * {"b": 1, "k": 1e3, "m": 1e6, "g": 1e9}[unit])
+
+
+def mb(n):
+    return f"{n / 1e6:.1f} MB" if n >= 1e6 else f"{n / 1e3:.0f} KB"
+
+
+def is_nebo(path):
+    try:
+        with pikepdf.open(path) as pdf:
+            info = pdf.docinfo
+            text = f"{info.get('/Creator', '')} {info.get('/Producer', '')}".lower()
+            return "nebo" in text or "myscript" in text
+    except Exception:
+        return False
+
+
+def output_suffix(args, notebook=False):
+    if notebook:   # .nebo -> name.pdf / name_dark.pdf
+        return DARK_SUFFIX if (args.dark or args.dark_only) else ""
+    if args.dark_only:
+        return DARK_SUFFIX
+    return SUFFIX + (DARK_SUFFIX if args.dark else "")
+
+
+def output_path(src, args):
+    if args.output:
+        return args.output
+    notebook = src.lower().endswith(".nebo")
+    name = os.path.splitext(os.path.basename(src))[0] + output_suffix(args, notebook) + ".pdf"
+    folder = args.outdir or os.path.dirname(os.path.abspath(src))
+    return os.path.join(folder, name)
+
+
+def compression_steps(args):
+    """(tolerance, image ppi, forced) steps; image ppi 0 = images untouched.
+
+    Without --fit: one step. Strokes only, unless --images (then images too).
+    With --fit, strokes first, then images, in two levels:
+      1. safe strokes:   tolerance up to 0.3 pt (images untouched, unless --images)
+      2. safe images:    --image-dpi (300), then 250 → 200 → 150 ppi
+      3. forced strokes: 0.4 → 0.5 pt   (visible; warns)
+      4. forced images:  120 → 100 ppi  (visible; warns)
+    --keep-images skips steps 2 and 4."""
+    dpi = args.image_dpi
+    base = dpi if args.images else 0
+    steps = [(args.tolerance, base, False)]
+    if not args.fit:
+        return steps
+    fit_dpi = 0 if args.keep_images else dpi
+    eps = args.tolerance
+    # 1. safe strokes
+    for t in FIT_SAFE_TOLERANCES:
+        if t > eps:
+            steps.append((t, base, False))
+    eps = max(eps, FIT_SAFE_TOLERANCES[-1])
+    # 2. safe images
+    low = base
+    if fit_dpi:
+        if not base:
+            steps.append((eps, fit_dpi, False))
+        low = fit_dpi
+        for d in FIT_SAFE_DPIS:
+            if d < low:
+                steps.append((eps, d, False))
+        low = min([fit_dpi] + [d for d in FIT_SAFE_DPIS if d < fit_dpi])
+    # 3. forced strokes
+    for t in FIT_FORCED_TOLERANCES:
+        if t > eps:
+            steps.append((t, low, True))
+    eps = max(eps, FIT_FORCED_TOLERANCES[-1])
+    # 4. forced images
+    if fit_dpi:
+        for d in FIT_FORCED_DPIS:
+            if d < low:
+                steps.append((eps, d, True))
+    return steps
+
+
+def _made_by_us(path):
+    try:
+        with pikepdf.open(path) as pdf:
+            return str(pdf.docinfo.get("/Producer", "")).startswith("nebo ")
+    except Exception:
+        return False
+
+
+def convert_notebook(src, dst, args, dark, log, warn):
+    """.nebo -> PDF: vector strokes (simplified), images, optional black background.
+    Returns an exit code."""
+    name = os.path.basename(src)
+    if os.path.exists(dst) and not args.output and not _made_by_us(dst):
+        warn(f"✗ {name}: {dst} already exists and wasn't made by this tool; "
+             f"not overwriting it (use -o to choose another name)")
+        return 1
+    orig_size = os.path.getsize(src)
+    if args.dark_only:
+        steps = [(0.0, 0, False)]
+    else:
+        steps = compression_steps(args)
+    code = 0
+    try:
+        forced_used = False
+        for eps, step_dpi, forced in steps:
+            forced_used = forced_used or forced
+            t0 = time.time()
+            what = "no simplification" if not eps else f"tolerance {eps} pt ≈ {eps * PT_TO_MM:.3f} mm"
+            img_txt = f" · images ≤ {step_dpi} ppi" if step_dpi else " · images untouched"
+            dark_txt = " · black background" if dark else ""
+            log(f"→ {name} ({mb(orig_size)}, .nebo notebook) · {what}{img_txt}{dark_txt} ...")
+            out_dir = os.path.dirname(os.path.abspath(dst))
+            fd, tmp = tempfile.mkstemp(suffix=".pdf", dir=out_dir)
+            os.close(fd)
+            try:
+                pages, chars, failed = nebo_to_pdf(src, tmp, eps, text=not args.no_text)
+                _, _, imgs, _ = shrink(tmp, dst, 0, args.decimals, step_dpi, dark=dark, simplify=False)
+            finally:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            size = os.path.getsize(dst)
+            log(f"  {pages} pages · {mb(orig_size)} .nebo → {mb(size)} PDF · {time.time() - t0:.0f} s")
+            if not args.no_text:
+                log(f"  text layer: {chars:,} recognized characters (invisible; select, copy, search)")
+                if failed:
+                    warn(f"⚠ {name}: the recognized text of {failed} page(s) couldn't be read; "
+                         f"those pages have no text layer")
+            if imgs and imgs[0]:
+                log(f"  images: {imgs[0]} of {imgs[1]} resampled, {mb(imgs[2])} → {mb(imgs[3])}")
+            if not args.fit or size <= args.fit:
+                break
+        if args.fit and size > args.fit:
+            warn(f"⚠ {name}: ended at {mb(size)}, above {mb(args.fit)} even at the lowest quality step")
+            code = 3
+        elif forced_used:
+            warn(f"⚠ {name}: reaching {mb(args.fit)} needed the last-resort steps; "
+                 f"strokes or figures may look slightly worse")
+        if args.verify:
+            log("  · --verify skipped: a .nebo has no PDF to compare against")
+        log(f"  ✓ saved to {dst}")
+    except Exception as e:
+        warn(f"✗ {name}: couldn't convert this .nebo ({e})")
+        code = 1
+    return code
+
+
+# ----------------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------------
+def main():
+    p = argparse.ArgumentParser(
+        prog="nebo",
+        description="Shrink PDFs exported from Nebo (MyScript), or convert .nebo notebooks to PDF.\n"
+                    "\n"
+                    "examples:\n"
+                    "  nebo notes.pdf               compress strokes only (images untouched),\n"
+                    "                               whatever the resulting size\n"
+                    "  nebo notes.pdf --images      compress strokes and images,\n"
+                    "                               whatever the resulting size\n"
+                    "  nebo notes.pdf --fit         compress until the file is <= 10 MB:\n"
+                    "                               strokes first, then images (see --fit)\n"
+                    "  nebo notes.pdf --fit 8MB     same, with another size limit",
+        epilog="--fit order (stops at the first step that fits):\n"
+               "  1. strokes  0.15 -> 0.2 -> 0.25 -> 0.3 pt          (not visible)\n"
+               "  2. images   300 -> 250 -> 200 -> 150 ppi          (not visible)\n"
+               "  3. strokes  0.4 -> 0.5 pt                          (visible, warns)\n"
+               "  4. images   120 -> 100 ppi                         (visible, warns)\n"
+               "\n"
+               "Exit codes: 0 ok, 1 error, 2 invalid arguments, 3 --fit size not reached,\n"
+               "            4 verification found differences",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    class FitAction(argparse.Action):
+        """--fit [SIZE]: if the word after --fit isn't a size, it's a file name."""
+        def __call__(self, parser, ns, value, option_string=None):
+            if value is None:
+                setattr(ns, self.dest, FIT_DEFAULT)
+                return
+            try:
+                setattr(ns, self.dest, parse_size(value))
+            except argparse.ArgumentTypeError:
+                setattr(ns, self.dest, FIT_DEFAULT)
+                ns.extra_files = getattr(ns, "extra_files", []) + [value]
+
+    p.add_argument("files", nargs="*", help="PDF and/or .nebo file(s) to process")
+    p.add_argument("-o", "--output", help="output file (only with a single input file)")
+    p.add_argument("-d", "--outdir", help="folder for the output files")
+    p.add_argument("-f", "--fit", nargs="?", action=FitAction, metavar="SIZE",
+                   help="compress until the file is at most SIZE (default 10MB): strokes first, "
+                        "then images; steps that show (strokes 0.4-0.5 pt, images 120-100 ppi) only "
+                        "as a last resort, with a warning. Images are included even without --images")
+    p.add_argument("-m", "--max-size", dest="fit", type=parse_size, help=argparse.SUPPRESS)  # old name
+    p.add_argument("-t", "--tolerance", type=float, default=0.15,
+                   help="max allowed stroke deviation in PDF points (default 0.15 pt ≈ 0.05 mm)")
+    p.add_argument("--decimals", type=int, default=1,
+                   help="decimal places kept in stroke coordinates of PDFs (default 1)")
+    p.add_argument("-i", "--images", action="store_true",
+                   help="also compress images (by default only strokes are compressed)")
+    p.add_argument("--image-dpi", type=int, default=DEFAULT_IMAGE_DPI, metavar="PPI",
+                   help=f"with --images or --fit: resample images drawn above 1.3×PPI down to PPI "
+                        f"(default {DEFAULT_IMAGE_DPI})")
+    p.add_argument("--keep-images", action="store_true",
+                   help="with --fit: never touch images, reach the size with strokes only")
+    p.add_argument("--no-text", action="store_true",
+                   help=".nebo only: leave out the invisible recognized-text layer (search/copy)")
+    p.add_argument("--dark", action="store_true",
+                   help="black background: black ink becomes white, greys are inverted, "
+                        "coloured ink and images keep their colours")
+    p.add_argument("--dark-only", action="store_true",
+                   help="like --dark but without compressing anything")
+    p.add_argument("--verify", action="store_true",
+                   help="visually compare every page with the original PDF (needs pypdfium2 and numpy)")
+    p.add_argument("--skip-done", action="store_true",
+                   help="skip files whose output already exists and is newer (useful with cron)")
+    p.add_argument("--force", action="store_true",
+                   help="also process PDFs that don't look like Nebo/MyScript exports")
+    p.add_argument("-q", "--quiet", action="store_true", help="only print warnings and errors")
+    args = p.parse_args()
+    args.files = list(args.files) + getattr(args, "extra_files", [])
+    if not args.files:
+        p.error("no input files")
+
+    if args.output and len(args.files) > 1:
+        p.error("-o/--output only works with a single input file; use -d/--outdir for several")
+    if args.dark_only and args.fit:
+        p.error("--dark-only doesn't compress, so it can't be combined with --fit; use --dark")
+    if args.images and args.keep_images:
+        p.error("--images and --keep-images contradict each other; use one of them")
+    if args.outdir:
+        os.makedirs(args.outdir, exist_ok=True)
+    dark = args.dark or args.dark_only
+
+    def log(msg):
+        if not args.quiet:
+            print(msg, flush=True)
+
+    def warn(msg):
+        print(msg, file=sys.stderr, flush=True)
+
+    exit_code = 0
+    for src in args.files:
+        name = os.path.basename(src)
+        if not os.path.isfile(src):
+            warn(f"✗ {name}: file not found")
+            exit_code = max(exit_code, 1)
+            continue
+        stem = os.path.splitext(name)[0]
+        notebook = name.lower().endswith(".nebo") or is_nebo_notebook(src)
+        if not notebook and (stem.endswith(SUFFIX) or stem.endswith(DARK_SUFFIX)):
+            log(f"· {name}: already an output of nebo, skipped")
+            continue
+        dst = output_path(src, args)
+        if args.skip_done and os.path.exists(dst) and os.path.getmtime(dst) >= os.path.getmtime(src):
+            log(f"· {name}: already done, skipped")
+            continue
+        if notebook:
+            exit_code = max(exit_code, convert_notebook(src, dst, args, dark, log, warn))
+            continue
+        if not args.force and not is_nebo(src):
+            warn(f"✗ {name}: doesn't look like a Nebo/MyScript PDF (use --force to process it anyway)")
+            exit_code = max(exit_code, 1)
+            continue
+
+        orig_size = os.path.getsize(src)
+        try:
+            if args.dark_only:
+                t0 = time.time()
+                log(f"→ {name} ({mb(orig_size)}) · black background, no compression ...")
+                _, _, _, inverted = shrink(src, dst, 0, args.decimals, 0, dark=True, simplify=False)
+                size = os.path.getsize(dst)
+                log(f"  {mb(orig_size)} → {mb(size)} · {inverted} grey colours inverted · "
+                    f"{time.time() - t0:.0f} s")
+            else:
+                steps = compression_steps(args)
+                forced_used = False
+                for eps, step_dpi, forced in steps:
+                    forced_used = forced_used or forced
+                    t0 = time.time()
+                    img_txt = f" · images ≤ {step_dpi} ppi" if step_dpi else " · images untouched"
+                    dark_txt = " · black background" if dark else ""
+                    log(f"→ {name} ({mb(orig_size)}) · tolerance {eps} pt ≈ {eps * PT_TO_MM:.3f} mm"
+                        f"{img_txt}{dark_txt} ...")
+                    before, after, imgs, inverted = shrink(src, dst, eps, args.decimals, step_dpi, dark=dark)
+                    size = os.path.getsize(dst)
+                    cut = (1 - after / before) * 100 if before else 0
+                    log(f"  {mb(orig_size)} → {mb(size)}  ({size / orig_size * 100:.0f} %) · "
+                        f"points {before:,} → {after:,} (−{cut:.0f} %) · {time.time() - t0:.0f} s")
+                    if imgs and imgs[0]:
+                        log(f"  images: {imgs[0]} of {imgs[1]} resampled, {mb(imgs[2])} → {mb(imgs[3])}")
+                    if not args.fit or size <= args.fit:
+                        break
+                if args.fit and size > args.fit:
+                    last_eps, last_dpi, _ = steps[-1]
+                    limits = f"tolerance {last_eps} pt" + (f" and images at {last_dpi} ppi" if last_dpi else "")
+                    warn(f"⚠ {name}: ended at {mb(size)}, above {mb(args.fit)} even with {limits}")
+                    exit_code = max(exit_code, 3)
+                elif forced_used:
+                    warn(f"⚠ {name}: reaching {mb(args.fit)} needed the last-resort steps; "
+                         f"strokes or figures may look slightly worse")
+                if size >= orig_size:
+                    warn(f"⚠ {name}: output is not smaller than the original")
+
+            if args.verify and args.dark_only:
+                log("  · --verify skipped: --dark-only doesn't compress, so there's nothing to compare")
+            elif args.verify:
+                ref = None
+                try:
+                    if dark:
+                        # compare against a dark-but-uncompressed copy, so only compression is checked
+                        fd, ref = tempfile.mkstemp(suffix=".pdf")
+                        os.close(fd)
+                        shrink(src, ref, 0, args.decimals, 0, dark=True, simplify=False)
+                    worst, page_no = verify(ref or src, dst)
+                finally:
+                    if ref and os.path.exists(ref):
+                        os.remove(ref)
+                if worst > VERIFY_THRESHOLD_PCT:
+                    warn(f"⚠ {name}: page {page_no} changed {worst:.2f} % of its pixels — check it")
+                    exit_code = max(exit_code, 4)
+                else:
+                    log(f"  ✓ verified: max difference {worst:.3f} % of pixels (page {page_no})")
+            log(f"  ✓ saved to {dst}")
+        except Exception as e:
+            warn(f"✗ {name}: {e}")
+            exit_code = max(exit_code, 1)
+
+    sys.exit(exit_code)
+
+
+if __name__ == "__main__":
+    main()
